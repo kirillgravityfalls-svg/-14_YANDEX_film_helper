@@ -1,13 +1,30 @@
 """HTTP API приложения. Формат запросов описан в docs/api_contract.md."""
+
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
+from openai import OpenAIError
 from pydantic import BaseModel, Field
 
-from app.agent import run_film_agent
-from app.llm import LLMError
+from app.agent import run_agent_turn
+from app.config import build_client
+from app.llm import LoggingCompletions
+from app.parser import as_client
 
 app = FastAPI(title="Film Helper")
+
+# История живёт в памяти процесса: после перезапуска диалоги начинаются заново
+MAX_DIALOGS = 200
+MAX_USER_TURNS = 10
+dialogs: dict[str, list] = {}
+
+
+def trim_history(messages: list) -> list:
+    """Оставляет system и последние ходы, не разрывая вызовы инструментов."""
+    turns = [i for i, message in enumerate(messages) if message["role"] == "user"]
+    if len(turns) <= MAX_USER_TURNS:
+        return messages
+    return [messages[0], *messages[turns[-MAX_USER_TURNS] :]]
 
 
 class ChatRequest(BaseModel):
@@ -47,7 +64,27 @@ def chat(request: ChatRequest) -> ChatResponse:
     """Принимает сообщение и возвращает ответ агента."""
     dialog_id = request.dialog_id or uuid4().hex
     try:
-        answer, usage = run_film_agent(request.message, dialog_id)
-    except LLMError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    return ChatResponse(dialog_id=dialog_id, answer=answer, usage=usage)
+        client = build_client()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    completions = LoggingCompletions(
+        client.chat.completions, agent="film_agent", dialog_id=dialog_id
+    )
+    try:
+        result = run_agent_turn(
+            request.message,
+            as_client(completions),
+            history=dialogs.get(dialog_id),
+            dialog_id=dialog_id,
+        )
+    except (OpenAIError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503, detail="Модель сейчас недоступна, попробуйте позже"
+        ) from exc
+    if not result.get("error"):
+        if dialog_id not in dialogs and len(dialogs) >= MAX_DIALOGS:
+            dialogs.pop(next(iter(dialogs)))
+        dialogs[dialog_id] = trim_history(result["messages"])
+    return ChatResponse(
+        dialog_id=dialog_id, answer=result["final_text"], usage=completions.usage
+    )
